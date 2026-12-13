@@ -14,8 +14,10 @@ import mujoco
 import numpy as np
 
 from .hair import Hair, HairConfig
-from .head import Head
+from .head import EllipsoidHead, MeshHead
 from .metrics import length_error, region_report
+from .styles import PRESETS, Style, random_style
+from .targets import CLASSIC_TAPER
 from .robot import Robot
 from .safety import SafetyMonitor
 from .scene import HOME_Q, RobotMount, build_mjcf, default_mounts
@@ -36,32 +38,49 @@ class SandboxConfig:
     tools: list[CuttingTool] | None = None     # one per robot; default all clippers
     mounts: list[RobotMount] | None = None
     hair: HairConfig = field(default_factory=HairConfig)
+    head: str = "mesh"                         # "mesh" (realistic) or "ellipsoid" (fast, v1)
+    style: Style | str = "medium_uniform"      # a Style, a preset name, or "random"
+    target: object = field(default_factory=lambda: CLASSIC_TAPER)  # callable(unit dirs) -> lengths, or {region: m}
+    hair_every: int = 5                        # run hair physics every N control steps (0 = off)
     control_dt: float = 0.02
     halt_on_violation: bool = False            # True = e-stop the offending robot
+    seed: int = 0
 
 
 class HaircutSandbox:
     def __init__(self, cfg: SandboxConfig | None = None):
         self.cfg = cfg or SandboxConfig()
-        self.head = Head()
+        self.head = MeshHead() if self.cfg.head == "mesh" else EllipsoidHead()
         mounts = self.cfg.mounts or default_mounts(self.cfg.n_robots)
         tools = self.cfg.tools or [CLIPPER] * len(mounts)
-        self.xml = build_mjcf(self.head, mounts)
-        self.model = mujoco.MjModel.from_xml_string(self.xml)
+        self.xml, assets = build_mjcf(self.head, mounts)
+        self.model = mujoco.MjModel.from_xml_string(self.xml, assets)
         self.data = mujoco.MjData(self.model)
         self.robots = [Robot(self.model, i, tools[i], self.head) for i in range(len(mounts))]
         self.n_substeps = max(1, round(self.cfg.control_dt / self.model.opt.timestep))
         self.reset()
 
     # ------------------------------------------------------------------ api
-    def reset(self, seed: int | None = None) -> dict:
+    def reset(self, seed: int | None = None, style: Style | str | None = None) -> dict:
+        """Reset robots and grow a fresh head of hair.
+
+        ``style`` overrides the configured starting style for this episode;
+        "random" samples a new one from ``styles.random_style``."""
         mujoco.mj_resetData(self.model, self.data)
         for r in self.robots:
             self.data.qpos[r.qpos_adr] = HOME_Q
             self.data.ctrl[r.act_ids] = HOME_Q
         mujoco.mj_forward(self.model, self.data)
-        hcfg = self.cfg.hair if seed is None else HairConfig(**{**self.cfg.hair.__dict__, "seed": seed})
-        self.hair = Hair(self.head, hcfg)
+        seed = self.cfg.seed if seed is None else seed
+        rng = np.random.default_rng(seed)
+        hcfg = HairConfig(**{**self.cfg.hair.__dict__, "seed": seed})
+        style = style or self.cfg.style
+        if isinstance(style, str):
+            style = random_style(rng) if style == "random" else PRESETS[style]
+        self.style = style
+        roots, normals, region = self.head.sample_scalp(hcfg.n_strands, rng)
+        props = style.generate(self.head, roots, normals, region, rng)
+        self.hair = Hair(self.head, hcfg, props, roots, normals, region)
         self.safety = SafetyMonitor(self.head)
         self.step_count = 0
         self.halted = [False] * len(self.robots)
@@ -97,8 +116,12 @@ class HaircutSandbox:
                 continue
             cut = self.hair.cut_with_guard if r.tool.kind == "clipper" else self.hair.cut_with_capsule
             cuts[r.idx] = cut(prev[r.idx], r.tool_pos(self.data), r.tool.cut_radius, r.idx)
-        # 4. safety
+        # 4. hair physics (slower rate than the arms; hair is light and damped)
         self.step_count += 1
+        if self.cfg.hair_every and self.step_count % self.cfg.hair_every == 0:
+            self.hair.dt_override = self.cfg.control_dt * self.cfg.hair_every
+            self.hair.step()
+        # 5. safety
         events = self.safety.check(self.step_count, self.model, self.data, self.robots)
         if self.cfg.halt_on_violation:
             for e in events:
@@ -117,15 +140,26 @@ class HaircutSandbox:
             "halted": list(self.halted),
         }
 
-    def evaluate(self, target: dict[str, float]) -> dict:
-        return {**length_error(self.hair, target), "safety": self.safety.summary(),
-                "steps": self.step_count, "sim_time_s": round(self.data.time, 3)}
+    def evaluate(self, target=None) -> dict:
+        """Score the current cut against ``target`` (default: the configured one)."""
+        target = self.cfg.target if target is None else target
+        return {**length_error(self.hair, target), "style": self.style.name,
+                "safety": self.safety.summary(), "steps": self.step_count,
+                "sim_time_s": round(self.data.time, 3)}
+
+    def target_length(self, p_world) -> float:
+        """Target length (m) for the scalp point nearest to ``p_world``."""
+        t = self.cfg.target
+        u = self.head.unit_dir(np.atleast_2d(p_world))
+        if callable(t):
+            return float(t(u)[0])
+        region = self.head.region_of(u)[0]
+        from .head import REGIONS
+        return float(t.get(REGIONS[region], np.inf))
 
     # ------------------------------------------------------------------ helpers
     def scalp_point(self, u_local: np.ndarray, offset: float) -> np.ndarray:
-        """Point at ``offset`` metres outside the scalp, along the normal at unit
-        direction ``u_local`` (head frame). Handy for writing planners."""
-        u = np.asarray(u_local, float)
-        u = u / np.linalg.norm(u)
-        p = u * self.head.axes
-        return self.head.center + p + offset * self.head.normal(p)
+        """Point ``offset`` metres outside the skin, along the normal, where a ray
+        from the skull centre in unit direction ``u_local`` meets the skin.
+        Handy for writing planners."""
+        return self.head.surface_point(u_local, offset)

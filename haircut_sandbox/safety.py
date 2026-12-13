@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 import mujoco
 import numpy as np
 
-from .head import Head
+from .head import HeadBase
 from .robot import Robot
 
 
@@ -20,7 +20,7 @@ class SafetyEvent:
 
 @dataclass
 class SafetyMonitor:
-    head: Head
+    head: HeadBase
     events: list[SafetyEvent] = field(default_factory=list)
 
     def check(self, step: int, model: mujoco.MjModel, data: mujoco.MjData, robots: list[Robot]) -> list[SafetyEvent]:
@@ -32,12 +32,12 @@ class SafetyMonitor:
                 d = np.linalg.norm(tip - z.center)
                 if d < z.radius + r.tool.cut_radius:
                     new.append(SafetyEvent(step, r.idx, f"keep_out:{z.name}", float(d)))
-            clearance = r.tool.clearance(float(self.head.approx_distance(tip)))
+            clearance = r.tool.clearance(float(self.head.sdf(tip[None])[0]))
             if clearance < r.tool.skin_clearance:
                 new.append(SafetyEvent(step, r.idx, "skin_contact", clearance))
             # arm links (not the tool tip) entering the head volume
             pts = np.array([p for _, p in r.link_points(data)])
-            if len(pts) and (self.head.scaled_radius(pts) < 1.0).any():
+            if len(pts) and self.head.inside(pts).any():
                 new.append(SafetyEvent(step, r.idx, "arm_head"))
         # robot-robot contacts come straight from MuJoCo's collision detection
         owner = {g: r.idx for r in robots for g in r.geom_ids}

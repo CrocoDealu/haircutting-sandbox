@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .head import Head
+from .head import HeadBase
 
 
 @dataclass
@@ -71,9 +71,9 @@ def _arm_xml(i: int, m: RobotMount, n: int) -> str:
     </body>"""
 
 
-def build_mjcf(head: Head, mounts: list[RobotMount]) -> str:
-    hc = " ".join(f"{v:.4f}" for v in head.center)
-    ha = " ".join(f"{v:.4f}" for v in head.axes)
+def build_mjcf(head: HeadBase, mounts: list[RobotMount]) -> tuple[str, dict[str, bytes]]:
+    """Returns (MJCF xml, asset files for ``MjModel.from_xml_string(xml, assets)``)."""
+    head_asset, head_geom, assets = head.mjcf()
     arms = "".join(_arm_xml(i, m, len(mounts)) for i, m in enumerate(mounts))
     acts = "".join(
         f'<position name="r{i}_a{j}" joint="r{i}_j{j}" kp="2000" kv="80"/>'
@@ -90,15 +90,16 @@ def build_mjcf(head: Head, mounts: list[RobotMount]) -> str:
     <default class="robot"><geom density="800"/></default>
   </default>
   <visual><global offwidth="1280" offheight="960"/></visual>
+  <asset>{head_asset}</asset>
   <worldbody>
     <light pos="0 -1 2" dir="0 0.5 -1"/>
     <geom type="plane" size="1.5 1.5 0.01" rgba="0.9 0.9 0.9 1" contype="0" conaffinity="0"/>
     <body name="client">
-      <geom name="head" type="ellipsoid" pos="{hc}" size="{ha}" rgba="0.95 0.8 0.7 1" contype="0" conaffinity="0"/>
-      <geom name="neck" type="capsule" fromto="{head.center[0]:.3f} 0 {head.center[2] - 0.08:.3f} {head.center[0] - 0.01:.3f} 0 {head.center[2] - 0.25:.3f}" size="0.055" rgba="0.95 0.8 0.7 1" contype="0" conaffinity="0"/>
-      <geom name="torso" type="box" pos="{head.center[0] - 0.02:.3f} 0 {head.center[2] - 0.45:.3f}" size="0.12 0.2 0.2" rgba="0.2 0.3 0.5 1" contype="0" conaffinity="0"/>
+      {head_geom}
+      <geom name="neck" type="capsule" fromto="{head.center[0] - 0.045:.3f} 0 {head.center[2] - 0.09:.3f} {head.center[0] - 0.05:.3f} 0 {head.center[2] - 0.25:.3f}" size="0.045" rgba="0.95 0.8 0.7 1" contype="0" conaffinity="0"/>
+      <geom name="torso" type="box" pos="{head.center[0] - 0.05:.3f} 0 {head.center[2] - 0.45:.3f}" size="0.12 0.2 0.2" rgba="0.2 0.3 0.5 1" contype="0" conaffinity="0"/>
     </body>
     {arms}
   </worldbody>
   <actuator>{acts}</actuator>
-</mujoco>"""
+</mujoco>""", assets

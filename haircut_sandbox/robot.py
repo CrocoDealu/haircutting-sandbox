@@ -106,11 +106,11 @@ class Robot:
             return dq
         pts = self.link_points(sd)
         P = np.array([p for _, p in pts])
-        d = self.head.approx_distance(P)
+        d, normals_all = self.head.sdf_and_normal(P)
         close = np.nonzero(d < margin)[0]
         if len(close) == 0:
             return dq
-        normals = self.head.normal(P[close] - self.head.center)
+        normals = normals_all[close]
         jacp = np.zeros((3, self.model.nv))
         for k, n in zip(close, normals):
             mujoco.mj_jac(self.model, sd, jacp, None, P[k], pts[k][0])

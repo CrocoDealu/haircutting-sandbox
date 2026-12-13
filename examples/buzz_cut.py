@@ -19,7 +19,7 @@ ap.add_argument("--out", default="buzz_cut.png")
 args = ap.parse_args()
 
 env = HaircutSandbox(SandboxConfig(n_robots=args.robots))
-before = env.hair.length.copy()
+before = env.hair.lengths().copy()
 planner = BuzzCutPlanner(env, guard=args.guard, orient_tool=args.orient_tool)
 obs = env.observe()
 t = time.time()
